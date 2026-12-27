@@ -296,3 +296,261 @@ async def test_reconcile_stale_alerts_skipped_when_prometheus_still_firing(
     )
     assert len(reconciled) == 0
 
+
+def _make_webhook_payload(alerts: list[dict], status: str = "firing") -> dict:
+    """Build a minimal valid Alertmanager webhook payload for tests."""
+    first_alert_name = alerts[0]["labels"].get("alertname", "TestAlert")
+    return {
+        "version": "4",
+        "status": status,
+        "receiver": "backend-webhook",
+        "alerts": alerts,
+        "groupLabels": {"alertname": first_alert_name},
+        "commonLabels": {"alertname": first_alert_name},
+        "commonAnnotations": {},
+        "externalURL": "http://alertmanager:9093",
+    }
+
+
+@pytest.mark.asyncio
+async def test_webhook_infrastructure_container_alert_persists_with_null_target_and_source_label(
+    async_client: AsyncClient,
+):
+    """Infrastructure cAdvisor container alert persists with target_id=None and container:<name> source_label."""
+    payload = _make_webhook_payload(
+        [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "ContainerHighMemory",
+                    "job": "cadvisor",
+                    "name": "monitoring-kafka",
+                    "instance": "cadvisor:8080",
+                    "scope": "infrastructure",
+                    "severity": "warning",
+                },
+                "annotations": {
+                    "summary": "Container memory high",
+                    "description": "monitoring-kafka exceeded 85% memory limit",
+                },
+                "startsAt": "2026-09-20T20:00:00Z",
+                "endsAt": "0001-01-01T00:00:00Z",
+                "fingerprint": "infra-kafka-1",
+            }
+        ]
+    )
+
+    with patch("app.services.alert_service.send_telegram_alert") as mock_tg:
+        response = await async_client.post("/api/alerts/webhook", json=payload)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "processed": 1}
+
+    alerts = (await async_client.get("/api/alerts")).json()
+    assert len(alerts) == 1
+    assert alerts[0]["target_id"] is None
+    assert alerts[0]["source_label"] == "container:monitoring-kafka"
+    assert alerts[0]["alert_name"] == "ContainerHighMemory"
+    assert alerts[0]["severity"] == "warning"
+    assert alerts[0]["status"] == "firing"
+    mock_tg.assert_called_once()
+    assert mock_tg.call_args.kwargs["instance"] == "cadvisor:8080"
+
+    # Overly long container names must be capped at 255 characters to match VARCHAR(255)
+    from app.services.alert_service import _build_infrastructure_source_label
+
+    long_label = _build_infrastructure_source_label({"name": "x" * 300})
+    assert len(long_label) == 255
+    assert long_label.startswith("container:")
+
+
+@pytest.mark.asyncio
+async def test_webhook_infrastructure_alerts_dedup_per_source_label_and_resolve_independently(
+    async_client: AsyncClient,
+):
+    """Two containers firing the same alert with NULL target_id deduplicate and resolve independently."""
+    kafka_firing = {
+        "status": "firing",
+        "labels": {
+            "alertname": "ContainerHighMemory",
+            "job": "cadvisor",
+            "name": "monitoring-kafka",
+            "instance": "cadvisor:8080",
+            "scope": "infrastructure",
+            "severity": "critical",
+        },
+        "annotations": {"description": "Kafka high memory"},
+        "startsAt": "2026-09-20T20:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "fingerprint": "infra-kafka-mem",
+    }
+    db_firing = {
+        "status": "firing",
+        "labels": {
+            "alertname": "ContainerHighMemory",
+            "job": "cadvisor",
+            "name": "monitoring-db",
+            "instance": "cadvisor:8080",
+            "scope": "infrastructure",
+            "severity": "critical",
+        },
+        "annotations": {"description": "Postgres high memory"},
+        "startsAt": "2026-09-20T20:01:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "fingerprint": "infra-db-mem",
+    }
+
+    with patch("app.services.alert_service.send_telegram_alert") as mock_tg:
+        # Intra-batch duplicate firing for the same container must deduplicate to 1 row
+        resp_intra_dup = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([kafka_firing, kafka_firing]),
+        )
+        assert resp_intra_dup.status_code == 200
+        assert resp_intra_dup.json()["processed"] == 1
+        assert mock_tg.call_count == 1
+        assert len((await async_client.get("/api/alerts")).json()) == 1
+
+        # Second container firing the same alert name with target_id=None must NOT be dropped,
+        # while repeated kafka_firing in the same batch remains deduplicated
+        resp_both = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([kafka_firing, db_firing]),
+        )
+        assert resp_both.status_code == 200
+        assert resp_both.json()["processed"] == 1
+        assert mock_tg.call_count == 2
+
+        # Repeated firing webhook for kafka must deduplicate without touching db
+        resp_dup = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([kafka_firing]),
+        )
+        assert resp_dup.status_code == 200
+        assert resp_dup.json()["processed"] == 0
+        assert mock_tg.call_count == 2
+
+        # Resolve only monitoring-kafka; monitoring-db must remain firing
+        kafka_resolved = {
+            **kafka_firing,
+            "status": "resolved",
+            "endsAt": "2026-09-20T20:05:00Z",
+        }
+        resp_resolve_kafka = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([kafka_resolved], status="resolved"),
+        )
+        assert resp_resolve_kafka.status_code == 200
+        assert resp_resolve_kafka.json()["processed"] == 1
+
+    alerts_by_source = {
+        a["source_label"]: a for a in (await async_client.get("/api/alerts")).json()
+    }
+    assert set(alerts_by_source.keys()) == {
+        "container:monitoring-kafka",
+        "container:monitoring-db",
+    }
+    assert alerts_by_source["container:monitoring-kafka"]["target_id"] is None
+    assert alerts_by_source["container:monitoring-kafka"]["status"] == "resolved"
+    assert alerts_by_source["container:monitoring-kafka"]["resolved_at"] is not None
+
+    assert alerts_by_source["container:monitoring-db"]["target_id"] is None
+    assert alerts_by_source["container:monitoring-db"]["status"] == "firing"
+    assert alerts_by_source["container:monitoring-db"]["resolved_at"] is None
+
+    # Now resolve monitoring-db independently
+    db_resolved = {
+        **db_firing,
+        "status": "resolved",
+        "endsAt": "2026-09-20T20:08:00Z",
+    }
+    with patch("app.services.alert_service.send_telegram_alert"):
+        resp_resolve_db = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([db_resolved], status="resolved"),
+        )
+    assert resp_resolve_db.status_code == 200
+    assert resp_resolve_db.json()["processed"] == 1
+
+    final_by_source = {
+        a["source_label"]: a for a in (await async_client.get("/api/alerts")).json()
+    }
+    assert final_by_source["container:monitoring-db"]["status"] == "resolved"
+    assert final_by_source["container:monitoring-db"]["resolved_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_webhook_infrastructure_non_container_job_uses_job_instance_source_label(
+    async_client: AsyncClient,
+):
+    """Non-container infrastructure jobs build <job>:<instance> or <job> source labels and fall back cleanly."""
+    core_node_alert = {
+        "status": "firing",
+        "labels": {
+            "alertname": "CoreNodeHighCPU",
+            "job": "core-node",
+            "instance": "core-node-exporter:9100",
+            "severity": "warning",
+        },
+        "annotations": {"description": "Core VM CPU above 85%"},
+        "startsAt": "2026-09-20T20:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "fingerprint": "infra-core-cpu",
+    }
+    prometheus_no_instance_alert = {
+        "status": "firing",
+        "labels": {
+            "alertname": "InstanceDown",
+            "job": "prometheus",
+            "severity": "critical",
+        },
+        "annotations": {"description": "Prometheus scrape failure"},
+        "startsAt": "2026-09-20T20:02:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "fingerprint": "infra-prom-down",
+    }
+
+    with patch("app.services.alert_service.send_telegram_alert") as mock_tg:
+        resp = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([core_node_alert, prometheus_no_instance_alert]),
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["processed"] == 2
+
+    alerts_by_name = {
+        a["alert_name"]: a for a in (await async_client.get("/api/alerts")).json()
+    }
+    assert alerts_by_name["CoreNodeHighCPU"]["target_id"] is None
+    assert (
+        alerts_by_name["CoreNodeHighCPU"]["source_label"]
+        == "core-node:core-node-exporter:9100"
+    )
+    assert alerts_by_name["InstanceDown"]["target_id"] is None
+    assert alerts_by_name["InstanceDown"]["source_label"] == "prometheus"
+
+    # Verify Telegram fallback uses source_label when instance label is empty
+    dispatched_instances = [c.kwargs["instance"] for c in mock_tg.call_args_list]
+    assert "core-node-exporter:9100" in dispatched_instances
+    assert "prometheus" in dispatched_instances
+
+    # Resolving an infrastructure InstanceDown alert must skip TCP target probe and succeed
+    prom_resolved = {
+        **prometheus_no_instance_alert,
+        "status": "resolved",
+        "endsAt": "2026-09-20T20:06:00Z",
+    }
+    with patch("app.services.alert_service.is_target_reachable") as mock_probe, \
+         patch("app.services.alert_service.send_telegram_alert") as mock_tg_resolve:
+        resp_res = await async_client.post(
+            "/api/alerts/webhook",
+            json=_make_webhook_payload([prom_resolved], status="resolved"),
+        )
+    assert resp_res.status_code == 200
+    assert resp_res.json()["processed"] == 1
+    mock_probe.assert_not_called()
+    mock_tg_resolve.assert_called_once()
+    assert mock_tg_resolve.call_args.kwargs["instance"] == "prometheus"
+
+

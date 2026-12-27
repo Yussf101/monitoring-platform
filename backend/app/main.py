@@ -59,7 +59,7 @@ app = FastAPI(
 # CORS configuration for frontend integration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -75,4 +75,10 @@ app.include_router(metrics.router)
 @app.get("/", tags=["Health"])
 async def health_check():
     """Health check endpoint."""
+    return {"status": "healthy", "service": settings.APP_NAME}
+
+
+@app.get("/api/health", tags=["Health"])
+async def api_health_check():
+    """API health check endpoint for probes and reverse proxies."""
     return {"status": "healthy", "service": settings.APP_NAME}

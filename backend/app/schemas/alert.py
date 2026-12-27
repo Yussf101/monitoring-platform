@@ -43,7 +43,8 @@ class AlertRead(BaseModel):
     """Response schema matching the Alert ORM model."""
 
     id: int
-    target_id: int
+    target_id: int | None
+    source_label: str | None = None
     alert_name: str
     severity: str
     status: str
