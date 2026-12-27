@@ -1,0 +1,30 @@
+# Copy to terraform.tfvars (gitignored) and replace placeholder values before running terraform plan/apply.
+resource_group_name = "rg-monitoring-platform"
+environment         = "production"
+project_name        = "monitoring-platform-v2"
+
+# Public GitHub repository and container image source
+github_repository = "<GITHUB_OWNER>/monitoring-platform-v2"
+github_branch     = "main"
+image_tag         = "latest"
+
+# Optional: operator IPv4 allowlisted on Key Vault & backup storage firewalls
+operator_ip = "<YOUR_PUBLIC_IPV4>"
+
+# Optional: human operator Entra ID object ID for Key Vault Secrets Officer when applied via CI
+operator_principal_id = ""
+
+# Optional: restricted SSH CIDR (leave empty to keep SSH port 22 closed publicly)
+admin_cidr = ""
+
+# OpenSSH public key installed on Core and Private Target VMs
+ssh_public_key = "<YOUR_SSH_ED25519_PUBLIC_KEY>"
+
+# Number of private Target Linux VMs (1 or 2)
+target_vm_count = 1
+
+# Output `github_cd_principal_id` from terraform/bootstrap (enables keyless CD via az vm run-command)
+github_cd_principal_id = ""
+
+# Email address receiving Azure Monitor CPU/Memory alerts
+alert_email = "<YOUR_ALERT_EMAIL>"
