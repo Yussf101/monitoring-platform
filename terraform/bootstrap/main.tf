@@ -194,7 +194,7 @@ resource "azurerm_consumption_budget_resource_group" "app" {
     threshold      = 50
     operator       = "GreaterThan"
     threshold_type = "Actual"
-    contact_emails = [var.alert_email]
+    contact_emails = var.alert_emails
   }
 
   notification {
@@ -202,7 +202,7 @@ resource "azurerm_consumption_budget_resource_group" "app" {
     threshold      = 80
     operator       = "GreaterThan"
     threshold_type = "Actual"
-    contact_emails = [var.alert_email]
+    contact_emails = var.alert_emails
   }
 
   notification {
@@ -210,7 +210,7 @@ resource "azurerm_consumption_budget_resource_group" "app" {
     threshold      = 100
     operator       = "GreaterThan"
     threshold_type = "Forecasted"
-    contact_emails = [var.alert_email]
+    contact_emails = var.alert_emails
   }
 
   lifecycle {

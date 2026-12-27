@@ -4,10 +4,13 @@ resource "azurerm_monitor_action_group" "ops" {
   short_name          = "monalerts"
   tags                = var.tags
 
-  email_receiver {
-    name                    = "ops-email"
-    email_address           = var.alert_email
-    use_common_alert_schema = true
+  dynamic "email_receiver" {
+    for_each = { for idx, email in distinct([for e in var.alert_emails : trimspace(e)]) : idx => email }
+    content {
+      name                    = "ops-email-${email_receiver.key}"
+      email_address           = email_receiver.value
+      use_common_alert_schema = true
+    }
   }
 }
 

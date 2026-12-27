@@ -205,12 +205,15 @@ variable "github_cd_principal_id" {
   default     = ""
 }
 
-variable "alert_email" {
-  description = "Email address receiving Azure Monitor infrastructure alerts."
-  type        = string
+variable "alert_emails" {
+  description = "Email addresses receiving Azure Monitor infrastructure alerts."
+  type        = list(string)
 
   validation {
-    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
-    error_message = "alert_email must be a valid email address."
+    condition = (
+      length(var.alert_emails) > 0 &&
+      alltrue([for email in var.alert_emails : can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", trimspace(email)))])
+    )
+    error_message = "alert_emails must contain at least one valid email address."
   }
 }

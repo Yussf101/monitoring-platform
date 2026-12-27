@@ -18,9 +18,9 @@ variable "core_vm_id" {
   type        = string
 }
 
-variable "alert_email" {
-  description = "Email address receiving Azure Monitor infrastructure alerts."
-  type        = string
+variable "alert_emails" {
+  description = "Email addresses receiving Azure Monitor infrastructure alerts."
+  type        = list(string)
 }
 
 variable "tags" {

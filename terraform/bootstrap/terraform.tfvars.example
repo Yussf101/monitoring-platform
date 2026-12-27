@@ -22,4 +22,4 @@ github_infra_principal_id = ""
 # FinOps monthly budget alert on rg-monitoring-platform
 monthly_budget_amount = 5
 budget_start_date     = "2026-12-01T00:00:00Z"
-alert_email           = "<YOUR_ALERT_EMAIL>"
+alert_emails          = ["<YOUR_ALERT_EMAIL>"]

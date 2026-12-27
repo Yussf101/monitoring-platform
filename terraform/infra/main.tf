@@ -91,6 +91,6 @@ module "monitoring" {
   name_prefix         = var.name_prefix
   environment         = var.environment
   core_vm_id          = module.compute.core_vm_id
-  alert_email         = var.alert_email
+  alert_emails        = var.alert_emails
   tags                = local.common_tags
 }

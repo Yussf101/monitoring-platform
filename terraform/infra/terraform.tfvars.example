@@ -26,5 +26,5 @@ target_vm_count = 1
 # Output `github_cd_principal_id` from terraform/bootstrap (enables keyless CD via az vm run-command)
 github_cd_principal_id = ""
 
-# Email address receiving Azure Monitor CPU/Memory alerts
-alert_email = "<YOUR_ALERT_EMAIL>"
+# Email addresses receiving Azure Monitor CPU/Memory alerts
+alert_emails = ["<YOUR_ALERT_EMAIL>"]
