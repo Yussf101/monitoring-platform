@@ -116,7 +116,7 @@ variable "github_infra_principal_id" {
 variable "monthly_budget_amount" {
   description = "Monthly FinOps spending budget threshold (USD) on the application Resource Group."
   type        = number
-  default     = 25
+  default     = 5
 
   validation {
     condition     = var.monthly_budget_amount > 0
