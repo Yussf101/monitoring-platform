@@ -1,7 +1,6 @@
 """
 Alert ORM model — stores alert history from Alertmanager.
 """
-from __future__ import annotations
 
 from datetime import datetime
 
@@ -13,11 +12,12 @@ from app.models.base import Base
 
 class Alert(Base):
     """
-    An alert event linked to a specific target.
+    An alert event linked to a monitored target or platform infrastructure source.
 
     Attributes:
         id: Auto-incrementing primary key.
-        target_id: Foreign key to the target that triggered the alert.
+        target_id: Nullable foreign key to the target that triggered the alert (NULL for infrastructure alerts).
+        source_label: Deterministic source identifier for infrastructure alerts (e.g. "container:monitoring-kafka").
         alert_name: Name of the alerting rule (e.g. "HighCpuUsage").
         severity: Alert level — "critical", "warning", or "info".
         status: Current state — "firing" or "resolved".
@@ -30,9 +30,10 @@ class Alert(Base):
     __tablename__ = "alerts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    target_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("targets.id", ondelete="CASCADE"), nullable=False
+    target_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("targets.id", ondelete="CASCADE"), nullable=True
     )
+    source_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
     alert_name: Mapped[str] = mapped_column(String(255), nullable=False)
     severity: Mapped[str] = mapped_column(
         String(20), nullable=False, default="warning"

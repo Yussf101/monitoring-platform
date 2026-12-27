@@ -10,9 +10,21 @@ export default defineConfig({
       "@": path.resolve(import.meta.dirname, "./src"),
     },
   },
+  server: {
+    proxy: {
+      "/api": "http://localhost:8000",
+      "/docs": "http://localhost:8000",
+      "/openapi.json": "http://localhost:8000",
+    },
+  },
   test: {
     globals: true,
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",
+    env: {
+      VITE_API_URL: "",
+      VITE_GRAFANA_URL: "",
+      VITE_PROMETHEUS_URL: "",
+    },
   },
 })

@@ -37,6 +37,9 @@ describe('TargetTable Component', () => {
     expect(screen.getByText('prod-api-01')).toBeInTheDocument();
     expect(screen.getByText(/192\.168\.1\.100/)).toBeInTheDocument();
     expect(screen.getByText('staging-db-01')).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(/Inspect prod-api-01 metrics in Grafana/i)
+    ).toHaveAttribute('href', '/grafana/d/Main-Dashboard?var-instance=192.168.1.100:9100');
   });
 
   it('displays empty state when no targets provided', () => {

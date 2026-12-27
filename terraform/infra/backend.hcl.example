@@ -1,0 +1,7 @@
+# Copy to backend.hcl (gitignored or generated from `terraform -chdir=terraform/bootstrap output -raw backend_hcl_snippet`)
+# and run: terraform init -backend-config=backend.hcl
+resource_group_name  = "rg-monitoring-tfstate"
+storage_account_name = "<TFSTATE_STORAGE_ACCOUNT_NAME>"
+container_name       = "tfstate"
+key                  = "infra/terraform.tfstate"
+use_azuread_auth     = true

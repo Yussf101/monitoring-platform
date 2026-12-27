@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { getDiscoveryTargets } from "../lib/api";
+import { API_BASE_URL, PROMETHEUS_BASE_URL } from "../lib/config";
 import type { DiscoveryTarget } from "../lib/types";
-import { Radio, Copy, Check, ExternalLink, Code2, RefreshCw, Terminal } from "lucide-react";
+import { Radio, Copy, Check, ExternalLink, Code2, RefreshCw, Terminal, Lock } from "lucide-react";
 
 export function DiscoveryPage() {
   const [discoveryTargets, setDiscoveryTargets] = useState<DiscoveryTarget[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
+  const [isRestricted, setIsRestricted] = useState(false);
   const [isCopied, setIsCopied] = useState(false);
   const [isCurlCopied, setIsCurlCopied] = useState(false);
 
@@ -15,9 +17,28 @@ export function DiscoveryPage() {
     try {
       const data = await getDiscoveryTargets();
       setDiscoveryTargets(data);
+      setIsRestricted(false);
       setError("");
-    } catch (err: any) {
-      setError(err.message || "Failed to query service discovery endpoint");
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Failed to query service discovery endpoint";
+      const isForbidden =
+        (typeof err === "object" &&
+          err !== null &&
+          "status" in err &&
+          (err as { status?: unknown }).status === 403) ||
+        /\b403\b|forbidden/i.test(message);
+
+      if (isForbidden) {
+        setIsRestricted(true);
+        setDiscoveryTargets([]);
+        setError("");
+      } else {
+        setIsRestricted(false);
+        setError(message);
+      }
     } finally {
       setIsLoading(false);
     }
@@ -33,7 +54,7 @@ export function DiscoveryPage() {
     setTimeout(() => setIsCopied(false), 2000);
   };
 
-  const curlCommand = `curl -s http://localhost:8000/api/discovery | jq .`;
+  const curlCommand = `curl -s ${API_BASE_URL || 'http://backend:8000'}/api/discovery | jq .`;
 
   const handleCopyCurl = () => {
     navigator.clipboard.writeText(curlCommand);
@@ -83,6 +104,24 @@ export function DiscoveryPage() {
         </div>
       </div>
 
+      {isRestricted && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-[6px] border border-[#d29922]/40 bg-[#d29922]/15 p-3.5 text-xs text-[#d29922] font-sans flex items-start gap-2.5"
+        >
+          <Lock className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="font-semibold text-foreground">
+              Service discovery endpoint is restricted to the internal network (HTTP 403).
+            </p>
+            <p className="text-muted-foreground leading-relaxed">
+              Prometheus scrapes <code className="font-mono text-foreground">/api/discovery</code> directly over the private backend network. Direct browser access is disabled in cloud deployments to protect target inventory metadata.
+            </p>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="rounded-[6px] border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive font-sans">
           <span className="font-semibold mr-2">[SD_ERROR]:</span>
@@ -107,16 +146,18 @@ export function DiscoveryPage() {
             <span className="linear-pill">
               active_sd
             </span>
-            <a
-              href="http://localhost:9090/targets"
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Inspect Prometheus native targets page in new tab"
-              className="inline-flex items-center gap-1.5 text-xs text-[#434eb0] dark:text-[#8b95f6] hover:text-[#5e6ad2] dark:hover:text-[#a5b4fc] hover:underline font-semibold"
-            >
-              <span>Prometheus Targets</span>
-              <ExternalLink className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
-            </a>
+            {PROMETHEUS_BASE_URL && (
+              <a
+                href={`${PROMETHEUS_BASE_URL}/targets`}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Inspect Prometheus native targets page in new tab"
+                className="inline-flex items-center gap-1.5 text-xs text-[#434eb0] dark:text-[#8b95f6] hover:text-[#5e6ad2] dark:hover:text-[#a5b4fc] hover:underline font-semibold"
+              >
+                <span>Prometheus Targets</span>
+                <ExternalLink className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
+              </a>
+            )}
           </div>
         </div>
 
@@ -192,7 +233,9 @@ export function DiscoveryPage() {
           <div className="p-4 flex-1">
             {discoveryTargets.length === 0 ? (
               <p className="text-xs text-muted-foreground py-8 text-center font-mono">
-                // No active scrape targets currently registered in database.
+                {isRestricted
+                  ? "// Service discovery payload is restricted to the internal Prometheus network."
+                  : "// No active scrape targets currently registered in database."}
               </p>
             ) : (
               <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">

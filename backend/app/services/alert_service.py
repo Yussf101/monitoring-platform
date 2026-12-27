@@ -18,6 +18,35 @@ from app.services.telegram_service import send_telegram_alert
 
 logger = logging.getLogger(__name__)
 
+INFRASTRUCTURE_JOBS = frozenset({"cadvisor", "prometheus", "core-node"})
+
+
+def _is_infrastructure_alert(labels: dict[str, str]) -> bool:
+    """Return True when alert labels denote a platform infrastructure alert."""
+    return (
+        labels.get("scope") == "infrastructure"
+        or labels.get("job") in INFRASTRUCTURE_JOBS
+    )
+
+
+def _build_infrastructure_source_label(labels: dict[str, str]) -> str:
+    """
+    Build a deterministic source identifier for infrastructure alerts without a target row.
+
+    Returns ``container:<name>`` when a non-empty container ``name`` label is present;
+    otherwise ``<job>:<instance>`` when ``instance`` is non-empty, or ``<job>``.
+    Truncated to 255 characters to match the ``alerts.source_label`` column length.
+    """
+    container_name = labels.get("name", "").strip()
+    if container_name:
+        label = f"container:{container_name}"
+    else:
+        job = labels.get("job", "").strip() or "infrastructure"
+        instance = labels.get("instance", "").strip()
+        label = f"{job}:{instance}" if instance else job
+
+    return label[:255]
+
 
 async def is_target_reachable(
     ip_address: str, port: int = 9100, timeout: float = 2.0
@@ -82,10 +111,12 @@ async def process_webhook(
     Process an incoming Alertmanager webhook payload.
 
     For each alert in the payload:
-    - Resolve the target by parsing the instance IP from labels.
-    - Firing alerts create a new Alert row.
-    - Resolved alerts update the most recent firing alert for the same target and rule.
-    - Unknown targets are logged and skipped (Alertmanager expects 200 regardless).
+    - Infrastructure alerts (``scope=infrastructure`` or infrastructure jobs) are
+      persisted with ``target_id=None`` and a deterministic ``source_label``.
+    - Target alerts resolve the target by parsing the instance IP from labels.
+    - Firing alerts create a new Alert row (deduplicated against active firing alerts).
+    - Resolved alerts update the most recent firing alert for the same target/source and rule.
+    - Unknown non-infrastructure targets are logged and skipped (Alertmanager expects 200 regardless).
 
     Args:
         db: Active database session.
@@ -103,26 +134,42 @@ async def process_webhook(
         instance = alert_data.labels.get("instance", "")
         ip_address = _parse_instance_ip(instance)
 
-        target = await _find_target_by_ip(db, ip_address)
-        if target is None:
-            logger.warning(
-                "No target found for IP %s (alert: %s) — skipping",
-                ip_address,
-                alert_name,
-            )
-            continue
+        target: Target | None = None
+        source_label: str | None = None
 
+        if _is_infrastructure_alert(alert_data.labels):
+            source_label = _build_infrastructure_source_label(alert_data.labels)
+            match_filters = (
+                Alert.target_id.is_(None),
+                Alert.alert_name == alert_name,
+                Alert.source_label == source_label,
+            )
+        else:
+            target = await _find_target_by_ip(db, ip_address)
+            if target is None:
+                logger.warning(
+                    "No target found for IP %s (alert: %s) — skipping",
+                    ip_address,
+                    alert_name,
+                )
+                continue
+            match_filters = (
+                Alert.target_id == target.id,
+                Alert.alert_name == alert_name,
+            )
+
+        target_id = target.id if target is not None else None
+        dispatch_instance = instance or source_label or "system"
         description = alert_data.annotations.get(
             "description", alert_data.annotations.get("summary", "")
         )
 
         if alert_data.status == "firing":
-            # Check if there's already an active firing alert for this target + rule
+            # Check if there's already an active firing alert for this target/source + rule
             result = await db.execute(
                 select(Alert)
                 .where(
-                    Alert.target_id == target.id,
-                    Alert.alert_name == alert_name,
+                    *match_filters,
                     Alert.status == "firing",
                 )
                 .limit(1)
@@ -138,7 +185,8 @@ async def process_webhook(
                 timezone.utc
             )
             alert_row = Alert(
-                target_id=target.id,
+                target_id=target_id,
+                source_label=source_label,
                 alert_name=alert_name,
                 severity=severity,
                 status="firing",
@@ -146,11 +194,12 @@ async def process_webhook(
                 fired_at=fired_at,
             )
             db.add(alert_row)
+            await db.flush()
             processed.append(alert_row)
             to_dispatch.append({
                 "alert_name": alert_name,
                 "status": "firing",
-                "instance": instance,
+                "instance": dispatch_instance,
                 "severity": severity,
                 "message": description,
             })
@@ -159,7 +208,7 @@ async def process_webhook(
             # For InstanceDown alerts, verify the target is genuinely reachable via TCP.
             # When host sleeps or scrapes pause, Alertmanager's resolve_timeout (5m)
             # dispatches a false "resolved" status even though targets remain offline.
-            if alert_name == "InstanceDown":
+            if alert_name == "InstanceDown" and target is not None:
                 try:
                     target_port = (
                         int(instance.split(":")[1])
@@ -179,12 +228,11 @@ async def process_webhook(
                     )
                     continue
 
-            # Find the most recent firing alert for this target + rule
+            # Find the most recent firing alert for this target/source + rule
             result = await db.execute(
                 select(Alert)
                 .where(
-                    Alert.target_id == target.id,
-                    Alert.alert_name == alert_name,
+                    *match_filters,
                     Alert.status == "firing",
                 )
                 .order_by(Alert.fired_at.desc())
@@ -203,11 +251,13 @@ async def process_webhook(
 
                 existing.status = "resolved"
                 existing.resolved_at = resolved_at
+                await db.flush()
                 processed.append(existing)
             else:
                 # No matching firing alert — create a resolved record for completeness
                 alert_row = Alert(
-                    target_id=target.id,
+                    target_id=target_id,
+                    source_label=source_label,
                     alert_name=alert_name,
                     severity=severity,
                     status="resolved",
@@ -217,12 +267,13 @@ async def process_webhook(
                     resolved_at=resolved_at,
                 )
                 db.add(alert_row)
+                await db.flush()
                 processed.append(alert_row)
 
             to_dispatch.append({
                 "alert_name": alert_name,
                 "status": "resolved",
-                "instance": instance,
+                "instance": dispatch_instance,
                 "severity": severity,
                 "message": description,
             })

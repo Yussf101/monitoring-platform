@@ -1,0 +1,25 @@
+# Copy to terraform.tfvars (gitignored) and replace placeholder values before running terraform apply.
+location                    = "westeurope"
+environment                 = "production"
+project_name                = "monitoring-platform-v2"
+tfstate_resource_group_name = "rg-monitoring-tfstate"
+app_resource_group_name     = "rg-monitoring-platform"
+
+# Your workstation public IPv4 address (curl -s https://ifconfig.me)
+operator_ip = "<YOUR_PUBLIC_IPV4>"
+
+# Optional additional IPv4 addresses/CIDRs allowlisted on tfstate storage
+allowed_tfstate_ips = []
+
+# GitHub repository for keyless OIDC federation
+manage_github_oidc = true
+github_repository  = "<GITHUB_OWNER>/monitoring-platform-v2"
+
+# Only needed if manage_github_oidc = false
+github_cd_principal_id    = ""
+github_infra_principal_id = ""
+
+# FinOps monthly budget alert on rg-monitoring-platform
+monthly_budget_amount = 5
+budget_start_date     = "2026-12-01T00:00:00Z"
+alert_emails          = ["<YOUR_ALERT_EMAIL>"]

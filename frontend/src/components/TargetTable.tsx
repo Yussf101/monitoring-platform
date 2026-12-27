@@ -13,6 +13,7 @@ import {
   Server
 } from "lucide-react";
 import type { Target } from "../lib/types";
+import { grafanaDashboardUrl } from "../lib/config";
 import { motion, AnimatePresence } from "framer-motion";
 import { EditTargetModal } from "./EditTargetModal";
 import {
@@ -172,7 +173,7 @@ export function TargetTable({ targets, onDelete, onRefresh = () => { }, searchFi
             {filteredTargets.map((target) => {
               const port = target.port || 9100;
               const isCopied = copiedId === target.id;
-              const grafanaUrl = `http://localhost:3001/d/Main-Dashboard?var-instance=${target.ip_address}:${port}`;
+              const grafanaUrl = grafanaDashboardUrl(`${target.ip_address}:${port}`);
 
               return (
                 <motion.div
@@ -317,7 +318,7 @@ export function TargetTable({ targets, onDelete, onRefresh = () => { }, searchFi
               {filteredTargets.map((target) => {
                 const port = target.port || 9100;
                 const isCopied = copiedId === target.id;
-                const grafanaUrl = `http://localhost:3001/d/Main-Dashboard?var-instance=${target.ip_address}:${port}`;
+                const grafanaUrl = grafanaDashboardUrl(`${target.ip_address}:${port}`);
 
                 return (
                   <tr key={target.id} className="linear-row hover:bg-white/[0.04] transition-colors group">

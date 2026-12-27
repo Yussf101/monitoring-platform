@@ -1,19 +1,36 @@
 # API Reference
 
 The Monitoring Platform backend exposes a REST API powered by FastAPI.
-This document details the main endpoints.
 
-**Base URL**: `http://localhost:8000`
+- **Local Development Base URL**: `http://127.0.0.1:8000`
+- **Production Base URL**: `https://<SITE_ADDRESS>` (same-origin behind Caddy edge TLS and `basic_auth`)
 
-FastAPI also provides interactive API documentation at:
-- Swagger UI: `http://localhost:8000/docs`
-- ReDoc: `http://localhost:8000/redoc`
+Interactive OpenAPI documentation:
+- Swagger UI: `/docs`
+- ReDoc: `/redoc`
+
+> **Production Edge Access Control:** Behind `caddy/Caddyfile`, all `/api/*`, `/docs`, and `/redoc` routes require HTTP `basic_auth` (unauthenticated requests return `401 Unauthorized`). Internal-only endpoints (`GET /api/discovery` and `POST /api/alerts/webhook`) are blocked at the Caddy edge with `403 Forbidden` and are reachable only on the internal `monitoring_net` Docker network.
+
+---
+
+## Health API
+
+### `GET /api/health`
+Container and deployment liveness probe.
+
+**Response** (`200 OK`):
+```json
+{
+  "status": "healthy",
+  "service": "Monitoring Platform API"
+}
+```
 
 ---
 
 ## Targets API
 
-Manage the servers/VMs being monitored.
+Manage the Linux servers/VMs being monitored.
 
 ### `GET /api/targets`
 List all targets.
@@ -23,12 +40,12 @@ List all targets.
 [
   {
     "id": 1,
-    "name": "web-server-01",
-    "ip_address": "192.168.1.50",
+    "name": "vm-target-01",
+    "ip_address": "10.20.2.4",
     "port": 9100,
     "os_type": "linux",
     "environment": "production",
-    "ssh_user": "youssef",
+    "ssh_user": "azureuser",
     "is_active": true,
     "created_at": "2026-10-01T12:00:00Z",
     "updated_at": "2026-10-01T12:00:00Z"
@@ -47,12 +64,12 @@ Register a new target.
 **Request Body**:
 ```json
 {
-  "name": "web-server-01",
-  "ip_address": "192.168.1.50",
+  "name": "vm-target-01",
+  "ip_address": "10.20.2.4",
   "port": 9100,
   "os_type": "linux",
   "environment": "production",
-  "ssh_user": "youssef",
+  "ssh_user": "azureuser",
   "is_active": true
 }
 ```
@@ -81,15 +98,15 @@ Remove a target and its associated alert history.
 ## Discovery API
 
 ### `GET /api/discovery`
-Prometheus HTTP SD endpoint. Prometheus polls this to dynamically discover active targets.
+Prometheus HTTP Service Discovery endpoint. Prometheus polls this every 30s on `monitoring_net` to discover active targets. Blocked at the public Caddy edge (`403 Forbidden`).
 
-**Response** (`200 OK`): Array of Prometheus discovery objects.
+**Response** (`200 OK`): Array of Prometheus HTTP SD objects.
 ```json
 [
   {
-    "targets": ["192.168.1.50:9100"],
+    "targets": ["10.20.2.4:9100"],
     "labels": {
-      "monitoring_name": "web-server-01",
+      "monitoring_name": "vm-target-01",
       "monitoring_os": "linux",
       "monitoring_env": "production"
     }
@@ -101,12 +118,14 @@ Prometheus HTTP SD endpoint. Prometheus polls this to dynamically discover activ
 
 ## Alerts API
 
+Supports both **target VM alerts** (`target_id` populated) and **infrastructure / container alerts** (e.g., cAdvisor rules with `scope: infrastructure`, where `target_id` is `null` and `source_label` identifies the container or job).
+
 ### `GET /api/alerts`
 List alert history, paginated and most recent first.
 
 **Query Parameters**:
-- `limit` (int): default 50
-- `offset` (int): default 0
+- `limit` (int): default `50`
+- `offset` (int): default `0`
 
 **Response** (`200 OK`): Array of Alert objects.
 ```json
@@ -114,6 +133,7 @@ List alert history, paginated and most recent first.
   {
     "id": 100,
     "target_id": 1,
+    "source_label": null,
     "alert_name": "HighCpuUsage",
     "severity": "critical",
     "status": "firing",
@@ -121,6 +141,18 @@ List alert history, paginated and most recent first.
     "fired_at": "2026-10-05T07:00:00Z",
     "resolved_at": null,
     "created_at": "2026-10-05T07:00:05Z"
+  },
+  {
+    "id": 101,
+    "target_id": null,
+    "source_label": "monitoring-backend",
+    "alert_name": "ContainerHighMemory",
+    "severity": "warning",
+    "status": "firing",
+    "message": "Container monitoring-backend memory usage exceeded 85%",
+    "fired_at": "2026-10-05T07:10:00Z",
+    "resolved_at": null,
+    "created_at": "2026-10-05T07:10:02Z"
   }
 ]
 ```
@@ -129,7 +161,7 @@ List alert history, paginated and most recent first.
 List all alerts associated with a specific target.
 
 ### `POST /api/alerts/webhook`
-Alertmanager webhook receiver. Receives notifications from Alertmanager and persists them.
+Alertmanager webhook receiver. Persists firing/resolved host and infrastructure alerts (with deduplication on `(target_id, alert_name)` or `(target_id IS NULL, source_label, alert_name)`) and dispatches Telegram notifications when configured. Blocked at the public Caddy edge (`403 Forbidden`).
 
 **Response** (`200 OK`):
 ```json
@@ -155,7 +187,7 @@ Retrieve the most recent metric snapshot for each target.
   {
     "id": 500,
     "target_id": 1,
-    "instance": "192.168.1.50:9100",
+    "instance": "10.20.2.4:9100",
     "cpu_usage_percent": 45.2,
     "memory_usage_percent": 60.1,
     "disk_usage_percent": 30.5,
@@ -169,15 +201,15 @@ Retrieve the most recent metric snapshot for each target.
 Retrieve historical metric snapshots for a specific target.
 
 **Query Parameters**:
-- `hours` (int): default 24
-- `limit` (int): default 500
+- `hours` (int): default `24`
+- `limit` (int): default `500`
 
 ### `GET /api/metrics/summary`
 Retrieve aggregated statistics (averages) per target over a given time window.
 
 **Query Parameters**:
 - `target_id` (int, optional)
-- `hours` (int): default 1
+- `hours` (int): default `1`
 
 **Response** (`200 OK`):
 ```json

@@ -18,25 +18,12 @@ __pycache__/
 *.swp
 *.swo
 
-# Docker
-.dockerignore
-
 # Log files
 *.log
 
-.gemini/
-.agent/
-.agents/
-.gsd/
-GSD-STYLE.md
-PROJECT_RULES.md
-implementation_plan.md
-task.md
-walkthrough.md
-model_capabilities.yaml
-adapters/
 docs/*
 !docs/images/
+!docs/azure-deployment-runbook.md
 scripts/
 
 # Academic report, PDFs, and local temporary assets
@@ -44,3 +31,16 @@ rapport/
 *.pdf
 rapport_pfa.zip
 screen_grafana_main.png
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+**/backend.hcl

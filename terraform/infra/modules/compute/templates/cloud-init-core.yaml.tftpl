@@ -1,0 +1,272 @@
+#cloud-config
+package_update: true
+package_upgrade: false
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - gnupg
+  - iptables
+  - jq
+  - nftables
+  - prometheus-node-exporter
+  - python3
+
+write_files:
+  - path: /etc/sysctl.d/99-monitoring-nat.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      net.ipv4.ip_forward = 1
+
+  - path: /etc/nftables.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      #!/usr/sbin/nft -f
+      table ip monitoring_nat
+      flush table ip monitoring_nat
+
+      table ip monitoring_nat {
+        chain forward {
+          type filter hook forward priority -10; policy accept;
+          ip saddr ${private_subnet_cidr} ct state established,related accept
+          ip saddr ${private_subnet_cidr} tcp dport { 80, 443 } accept
+          ip saddr ${private_subnet_cidr} udp dport { 53, 123 } accept
+          ip saddr ${private_subnet_cidr} drop
+        }
+
+        chain postrouting {
+          type nat hook postrouting priority srcnat; policy accept;
+          ip saddr ${private_subnet_cidr} oifname != "lo" masquerade
+        }
+      }
+
+  - path: /usr/local/sbin/configure-nat-docker-user.sh
+    permissions: "0755"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      # Docker sets filter/FORWARD policy to DROP; allow scoped private-subnet NAT
+      # traffic in DOCKER-USER (which Docker preserves across daemon restarts).
+      set -euo pipefail
+
+      PRIVATE_CIDR="${private_subnet_cidr}"
+
+      iptables -N DOCKER-USER 2>/dev/null || true
+      iptables -F DOCKER-USER
+      iptables -A DOCKER-USER -s "$PRIVATE_CIDR" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      iptables -A DOCKER-USER -d "$PRIVATE_CIDR" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      iptables -A DOCKER-USER -s "$PRIVATE_CIDR" -p tcp -m multiport --dports 80,443 -j ACCEPT
+      iptables -A DOCKER-USER -s "$PRIVATE_CIDR" -p udp -m multiport --dports 53,123 -j ACCEPT
+      iptables -A DOCKER-USER -s "$PRIVATE_CIDR" -j DROP
+      iptables -A DOCKER-USER -j RETURN
+
+  - path: /etc/systemd/system/monitoring-nat-docker-user.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Configure iptables DOCKER-USER NAT forward rules for private subnet
+      After=docker.service nftables.service
+      Requires=docker.service
+      PartOf=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/configure-nat-docker-user.sh
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/default/prometheus-node-exporter
+    permissions: "0644"
+    owner: root:root
+    content: |
+      ARGS="--web.listen-address=${core_vm_private_ip}:9100"
+
+  - path: /etc/tmpfiles.d/monitoring.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      d /run/monitoring 0700 root root -
+
+  - path: /etc/monitoring/platform.env
+    permissions: "0644"
+    owner: root:root
+    content: |
+      KEY_VAULT_NAME=${key_vault_name}
+      SITE_ADDRESS=${site_address}
+      BACKUP_STORAGE_ACCOUNT=${backup_storage_account}
+      BACKUP_CONTAINER=${backup_container}
+      IMAGE_REPO=${image_repo}
+      IMAGE_TAG=${image_tag}
+      DATA_DIR=/srv/monitoring-data
+
+  - path: /etc/monitoring/targets.json
+    permissions: "0644"
+    owner: root:root
+    content: |
+      ${indent(6, targets_json)}
+
+  - path: /usr/local/sbin/mount-monitoring-data.sh
+    permissions: "0755"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      MOUNT_POINT="/srv/monitoring-data"
+      mkdir -p "$MOUNT_POINT"
+
+      find_lun0() {
+        for candidate in /dev/disk/azure/scsi1/lun0 /dev/disk/azure/data/by-lun/0; do
+          if [[ -b "$candidate" ]]; then
+            readlink -f "$candidate"
+            return 0
+          fi
+        done
+        return 1
+      }
+
+      ensure_owner() {
+        local dir="$1"
+        local expected="$2"
+        local current
+        current="$(stat -c '%u:%g' "$dir")"
+        if [[ "$current" != "$expected" ]]; then
+          chown -R "$expected" "$dir"
+        fi
+      }
+
+      if ! mountpoint -q "$MOUNT_POINT"; then
+        DISK_DEV=""
+        for _ in $(seq 1 30); do
+          if DISK_DEV="$(find_lun0)"; then
+            break
+          fi
+          sleep 2
+        done
+
+        if [[ -z "$DISK_DEV" ]]; then
+          echo "ERROR: Azure Managed Data Disk LUN 0 not attached yet." >&2
+          exit 1
+        fi
+
+        if ! blkid "$DISK_DEV" >/dev/null 2>&1; then
+          mkfs.ext4 -F -L monitoring-data "$DISK_DEV"
+        fi
+
+        UUID="$(blkid -s UUID -o value "$DISK_DEV")"
+        if [[ -z "$UUID" ]]; then
+          echo "ERROR: Unable to read UUID for $DISK_DEV." >&2
+          exit 1
+        fi
+
+        if ! grep -q "UUID=$UUID" /etc/fstab; then
+          printf 'UUID=%s %s ext4 defaults,nofail,discard 0 2\n' "$UUID" "$MOUNT_POINT" >> /etc/fstab
+        fi
+
+        mount "$MOUNT_POINT"
+      fi
+
+      mkdir -p \
+        "$MOUNT_POINT/postgres" \
+        "$MOUNT_POINT/prometheus" \
+        "$MOUNT_POINT/alertmanager" \
+        "$MOUNT_POINT/grafana" \
+        "$MOUNT_POINT/kafka" \
+        "$MOUNT_POINT/caddy_data" \
+        "$MOUNT_POINT/caddy_config"
+
+      ensure_owner "$MOUNT_POINT/postgres" "70:70"
+      ensure_owner "$MOUNT_POINT/prometheus" "65534:65534"
+      ensure_owner "$MOUNT_POINT/alertmanager" "65534:65534"
+      ensure_owner "$MOUNT_POINT/grafana" "472:472"
+      ensure_owner "$MOUNT_POINT/kafka" "1000:1000"
+      ensure_owner "$MOUNT_POINT/caddy_data" "0:0"
+      ensure_owner "$MOUNT_POINT/caddy_config" "0:0"
+
+  - path: /etc/systemd/system/monitoring-platform.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Monitoring Platform Production Stack (Key Vault + Hardened Compose)
+      After=docker.service network-online.target monitoring-nat-docker-user.service
+      Wants=network-online.target
+      Requires=docker.service
+      StartLimitIntervalSec=0
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      Restart=on-failure
+      RestartSec=30s
+      TimeoutStartSec=600
+      EnvironmentFile=/etc/monitoring/platform.env
+      WorkingDirectory=/opt/monitoring
+      ExecStartPre=/usr/local/sbin/mount-monitoring-data.sh
+      ExecStartPre=/usr/bin/python3 /opt/monitoring/ops/fetch-keyvault-secrets.py
+      ExecStart=/usr/bin/docker compose --env-file /etc/monitoring/platform.env -f /opt/monitoring/docker-compose.prod.yml up -d --remove-orphans
+      ExecStartPost=/usr/bin/docker compose --env-file /etc/monitoring/platform.env -f /opt/monitoring/docker-compose.prod.yml run --rm --no-deps --entrypoint python -v /opt/monitoring/ops/register-targets.py:/tmp/register-targets.py:ro -v /etc/monitoring/targets.json:/tmp/targets.json:ro backend /tmp/register-targets.py --backend-url http://backend:8000 --targets-file /tmp/targets.json
+      ExecStop=/usr/bin/docker compose --env-file /etc/monitoring/platform.env -f /opt/monitoring/docker-compose.prod.yml down
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/monitoring-backup.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Automated PostgreSQL Backup to Azure Blob Storage (Managed Identity)
+      After=monitoring-platform.service
+
+      [Service]
+      Type=oneshot
+      EnvironmentFile=/etc/monitoring/platform.env
+      ExecStart=/bin/bash /opt/monitoring/ops/backup-postgres.sh
+
+  - path: /etc/systemd/system/monitoring-backup.timer
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Daily PostgreSQL Backup Timer (03:00 UTC)
+
+      [Timer]
+      OnCalendar=*-*-* 03:00:00 UTC
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - sysctl --system
+  - systemctl enable --now nftables
+  - nft -f /etc/nftables.conf
+  - systemctl enable --now prometheus-node-exporter
+  - systemctl restart prometheus-node-exporter
+  - systemd-tmpfiles --create /etc/tmpfiles.d/monitoring.conf
+  - |
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    . /etc/os-release
+    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$(dpkg --print-architecture)" "$VERSION_CODENAME" > /etc/apt/sources.list.d/docker.list
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    systemctl enable --now docker
+  - |
+    if [ ! -d /opt/monitoring/.git ]; then
+      git clone --branch "${github_branch}" --single-branch "https://github.com/${github_repository}.git" /opt/monitoring
+    fi
+    chmod +x /opt/monitoring/ops/*.sh /opt/monitoring/ops/*.py 2>/dev/null || true
+  - /usr/local/sbin/mount-monitoring-data.sh || true
+  - systemctl daemon-reload
+  - systemctl enable --now monitoring-nat-docker-user.service
+  - systemctl enable --now monitoring-backup.timer
+  - systemctl enable --no-block --now monitoring-platform.service

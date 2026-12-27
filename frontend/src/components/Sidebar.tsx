@@ -12,6 +12,7 @@ import {
   X
 } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { API_DOCS_URL, PROMETHEUS_BASE_URL, grafanaDashboardUrl } from '../lib/config';
 import { PulseLogo } from './PulseLogo';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -30,9 +31,11 @@ const navItems = [
 ];
 
 const externalLinks = [
-  { name: 'Grafana Metrics', href: 'http://localhost:3001/d/Main-Dashboard', icon: BarChart3 },
-  { name: 'Prometheus SD', href: 'http://localhost:9090', icon: Cpu },
-  { name: 'API Docs', href: 'http://localhost:8000/docs', icon: FileCode2 },
+  { name: 'Grafana Metrics', href: grafanaDashboardUrl(), icon: BarChart3 },
+  ...(PROMETHEUS_BASE_URL
+    ? [{ name: 'Prometheus SD', href: PROMETHEUS_BASE_URL, icon: Cpu }]
+    : []),
+  { name: 'API Docs', href: API_DOCS_URL, icon: FileCode2 },
 ];
 
 export function Sidebar({

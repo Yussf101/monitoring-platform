@@ -93,6 +93,10 @@ export function RecentAlerts({ alerts }: RecentAlertsProps) {
           <AnimatePresence mode="popLayout">
             {filteredAlerts.map((alert) => {
               const isFiring = alert.status === 'firing';
+              const sourceDisplay =
+                alert.target_id != null
+                  ? `#${alert.target_id}`
+                  : alert.source_label?.trim() || 'System';
               return (
                 <motion.div
                   key={alert.id}
@@ -114,7 +118,7 @@ export function RecentAlerts({ alerts }: RecentAlertsProps) {
                           {alert.alert_name}
                         </span>
                         <span className="linear-pill shrink-0">
-                          #{alert.target_id}
+                          {sourceDisplay}
                         </span>
                       </div>
                       {alert.message && (
