@@ -1,17 +1,18 @@
 services:
   db:
-    image: postgres:15-alpine
+    image: postgres:16.8-alpine
     container_name: monitoring-db
     env_file: .env
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U monitoring -d monitoring_platform"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
   backend:
     build:
@@ -20,7 +21,7 @@ services:
     container_name: monitoring-backend
     env_file: .env
     ports:
-      - "8000:8000"
+      - "${BACKEND_PORT:-8000}:8000"
     volumes:
       # Mount source code and migrations for hot-reload and alembic
       - ./backend/app:/app/app
@@ -33,10 +34,11 @@ services:
       sh -c "alembic upgrade head &&
              uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/discovery', timeout=2)\" || exit 1"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)\" || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
   frontend:
     build:
@@ -44,7 +46,7 @@ services:
       dockerfile: Dockerfile
     container_name: monitoring-frontend
     ports:
-      - "3000:80"
+      - "3000:8080"
     depends_on:
       backend:
         condition: service_started
@@ -66,10 +68,10 @@ services:
       - provision
 
   prometheus:
-    image: prom/prometheus:v2.53.0
+    image: prom/prometheus:v2.55.1
     container_name: monitoring-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/alerts:/etc/prometheus/alerts:ro
@@ -87,10 +89,10 @@ services:
     restart: unless-stopped
 
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.28.1
     container_name: monitoring-alertmanager
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
@@ -100,7 +102,7 @@ services:
     restart: unless-stopped
 
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:3.9.0
     container_name: monitoring-kafka
     environment:
       - KAFKA_NODE_ID=0
@@ -111,14 +113,17 @@ services:
       - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
       - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
       - KAFKA_AUTO_CREATE_TOPICS_ENABLE=true
+      - KAFKA_LOG_DIRS=/var/lib/kafka/data
+      - KAFKA_HEAP_OPTS=-Xmx384m -Xms256m
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     volumes:
-      - kafka_data:/bitnami/kafka
+      - kafka_data:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092 || exit 1"]
       interval: 10s
       timeout: 5s
+      start_period: 30s
       retries: 5
     restart: unless-stopped
 
@@ -143,10 +148,10 @@ services:
       context: ./pipeline
       dockerfile: Dockerfile
     container_name: monitoring-metrics-consumer
-    command: python -u consumer.py
+    env_file: .env
+    command: ["sh", "-c", "DATABASE_URL=\"$$PIPELINE_DATABASE_URL\" exec python -u consumer.py"]
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
-      - DATABASE_URL=postgresql://youssef:youssef10@db:5432/monitoring_platform
     depends_on:
       kafka:
         condition: service_healthy
@@ -155,8 +160,9 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.5.2
     container_name: monitoring-grafana
+    env_file: .env
     ports:
       - "3001:3000"
     volumes:
