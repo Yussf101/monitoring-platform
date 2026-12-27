@@ -1,0 +1,296 @@
+name: Terraform
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "policy/**"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Terraform lifecycle action on terraform/infra."
+        required: true
+        default: "plan"
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-infra
+  cancel-in-progress: false
+
+jobs:
+  validate-static:
+    name: Format, Validate & Conftest HCL Policies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.4"
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive terraform/
+
+      - name: Validate terraform/bootstrap
+        run: |
+          terraform -chdir=terraform/bootstrap init -backend=false -input=false
+          terraform -chdir=terraform/bootstrap validate
+
+      - name: Validate terraform/infra
+        run: |
+          terraform -chdir=terraform/infra init -backend=false -input=false
+          terraform -chdir=terraform/infra validate
+
+      - name: Verify Rego policies (conftest verify)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/project:ro" \
+            -w /project \
+            openpolicyagent/conftest:v0.71.1 \
+            verify --policy policy/terraform
+
+      - name: Evaluate HCL against Rego policies (conftest test)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/project:ro" \
+            -w /project \
+            openpolicyagent/conftest:v0.71.1 \
+            test --policy policy/terraform terraform/bootstrap terraform/infra
+
+  plan-pr:
+    name: Terraform Plan & Policy Gate (PR)
+    runs-on: ubuntu-latest
+    needs: [validate-static]
+    if: github.event_name == 'pull_request' && vars.AZURE_INFRA_CLIENT_ID != ''
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      ARM_USE_AZUREAD: "true"
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_INFRA_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+      TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+      TF_VAR_github_repository: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate and export Terraform input variables
+        env:
+          IN_SSH_PUBLIC_KEY: ${{ vars.TF_VAR_SSH_PUBLIC_KEY }}
+          IN_ALERT_EMAILS: ${{ vars.TF_VAR_ALERT_EMAILS }}
+          IN_OPERATOR_IP: ${{ vars.TF_VAR_OPERATOR_IP }}
+          IN_OPERATOR_PRINCIPAL_ID: ${{ vars.TF_VAR_OPERATOR_PRINCIPAL_ID }}
+          IN_GITHUB_CD_PRINCIPAL_ID: ${{ vars.TF_VAR_GITHUB_CD_PRINCIPAL_ID }}
+          IN_ADMIN_CIDR: ${{ vars.TF_VAR_ADMIN_CIDR }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for var_name in ARM_TENANT_ID ARM_SUBSCRIPTION_ID TFSTATE_RESOURCE_GROUP TFSTATE_STORAGE_ACCOUNT TFSTATE_CONTAINER; do
+            if [ -z "${!var_name}" ]; then
+              echo "ERROR: Required GitHub repository variable '${var_name}' is not set." >&2
+              missing=1
+            fi
+          done
+          if [ -z "${IN_SSH_PUBLIC_KEY}" ]; then
+            echo "ERROR: Required GitHub repository variable 'TF_VAR_SSH_PUBLIC_KEY' is not set." >&2
+            missing=1
+          fi
+          if [ -z "${IN_ALERT_EMAILS}" ]; then
+            echo "ERROR: Required GitHub repository variable 'TF_VAR_ALERT_EMAILS' is not set (expected JSON list, e.g. [\"ops@example.com\"])." >&2
+            missing=1
+          elif ! python3 -c 'import json, os, sys; v = json.loads(os.environ["IN_ALERT_EMAILS"]); sys.exit(0 if isinstance(v, list) and v and all(isinstance(x, str) and x.strip() for x in v) else 1)' >/dev/null 2>&1; then
+            echo "ERROR: 'TF_VAR_ALERT_EMAILS' must be a non-empty JSON list of email strings (e.g. [\"ops@example.com\"])." >&2
+            missing=1
+          fi
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+
+          write_env() {
+            local key="$1"
+            local val="$2"
+            local delim
+            delim="EOF_$(openssl rand -hex 16)"
+            printf '%s<<%s\n%s\n%s\n' "${key}" "${delim}" "${val}" "${delim}" >> "${GITHUB_ENV}"
+          }
+
+          write_env "TF_VAR_ssh_public_key" "${IN_SSH_PUBLIC_KEY}"
+          write_env "TF_VAR_alert_emails" "${IN_ALERT_EMAILS}"
+          if [ -n "${IN_OPERATOR_IP}" ]; then write_env "TF_VAR_operator_ip" "${IN_OPERATOR_IP}"; fi
+          if [ -n "${IN_OPERATOR_PRINCIPAL_ID}" ]; then write_env "TF_VAR_operator_principal_id" "${IN_OPERATOR_PRINCIPAL_ID}"; fi
+          if [ -n "${IN_GITHUB_CD_PRINCIPAL_ID}" ]; then write_env "TF_VAR_github_cd_principal_id" "${IN_GITHUB_CD_PRINCIPAL_ID}"; fi
+          if [ -n "${IN_ADMIN_CIDR}" ]; then write_env "TF_VAR_admin_cidr" "${IN_ADMIN_CIDR}"; fi
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.4"
+          terraform_wrapper: false
+
+      - name: Authenticate to Azure via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_INFRA_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Initialize remote azurerm backend (Entra ID RBAC)
+        run: |
+          terraform -chdir=terraform/infra init -input=false \
+            -backend-config="resource_group_name=${TFSTATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${TFSTATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${TFSTATE_CONTAINER}" \
+            -backend-config="key=infra/terraform.tfstate"
+
+      - name: Generate plan and evaluate Rego policies on plan JSON
+        run: |
+          terraform -chdir=terraform/infra plan -input=false -out=tfplan
+          terraform -chdir=terraform/infra show -json tfplan > terraform/infra/tfplan.json
+          docker run --rm \
+            -v "${{ github.workspace }}:/project:ro" \
+            -w /project \
+            openpolicyagent/conftest:v0.71.1 \
+            test --policy policy/terraform terraform/infra/tfplan.json
+
+      - name: Remove temporary plan files
+        if: always()
+        run: rm -f terraform/infra/tfplan terraform/infra/tfplan.json
+
+  dispatch-infra:
+    name: Terraform ${{ inputs.action }} (production)
+    runs-on: ubuntu-latest
+    needs: [validate-static]
+    if: github.event_name == 'workflow_dispatch'
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      ARM_USE_AZUREAD: "true"
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_INFRA_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+      TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+      TF_VAR_github_repository: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate required Azure infra, tfstate, and Terraform variables
+        env:
+          IN_SSH_PUBLIC_KEY: ${{ vars.TF_VAR_SSH_PUBLIC_KEY }}
+          IN_ALERT_EMAILS: ${{ vars.TF_VAR_ALERT_EMAILS }}
+          IN_OPERATOR_IP: ${{ vars.TF_VAR_OPERATOR_IP }}
+          IN_OPERATOR_PRINCIPAL_ID: ${{ vars.TF_VAR_OPERATOR_PRINCIPAL_ID }}
+          IN_GITHUB_CD_PRINCIPAL_ID: ${{ vars.TF_VAR_GITHUB_CD_PRINCIPAL_ID }}
+          IN_ADMIN_CIDR: ${{ vars.TF_VAR_ADMIN_CIDR }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for var_name in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID TFSTATE_RESOURCE_GROUP TFSTATE_STORAGE_ACCOUNT TFSTATE_CONTAINER; do
+            if [ -z "${!var_name}" ]; then
+              echo "ERROR: Required variable '${var_name}' is not set." >&2
+              missing=1
+            fi
+          done
+          if [ -z "${IN_SSH_PUBLIC_KEY}" ]; then
+            echo "ERROR: Required variable 'TF_VAR_SSH_PUBLIC_KEY' is not set." >&2
+            missing=1
+          fi
+          if [ -z "${IN_ALERT_EMAILS}" ]; then
+            echo "ERROR: Required variable 'TF_VAR_ALERT_EMAILS' is not set (expected JSON list, e.g. [\"ops@example.com\"])." >&2
+            missing=1
+          elif ! python3 -c 'import json, os, sys; v = json.loads(os.environ["IN_ALERT_EMAILS"]); sys.exit(0 if isinstance(v, list) and v and all(isinstance(x, str) and x.strip() for x in v) else 1)' >/dev/null 2>&1; then
+            echo "ERROR: 'TF_VAR_ALERT_EMAILS' must be a non-empty JSON list of email strings (e.g. [\"ops@example.com\"])." >&2
+            missing=1
+          fi
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+
+          write_env() {
+            local key="$1"
+            local val="$2"
+            local delim
+            delim="EOF_$(openssl rand -hex 16)"
+            printf '%s<<%s\n%s\n%s\n' "${key}" "${delim}" "${val}" "${delim}" >> "${GITHUB_ENV}"
+          }
+
+          write_env "TF_VAR_ssh_public_key" "${IN_SSH_PUBLIC_KEY}"
+          write_env "TF_VAR_alert_emails" "${IN_ALERT_EMAILS}"
+          if [ -n "${IN_OPERATOR_IP}" ]; then write_env "TF_VAR_operator_ip" "${IN_OPERATOR_IP}"; fi
+          if [ -n "${IN_OPERATOR_PRINCIPAL_ID}" ]; then write_env "TF_VAR_operator_principal_id" "${IN_OPERATOR_PRINCIPAL_ID}"; fi
+          if [ -n "${IN_GITHUB_CD_PRINCIPAL_ID}" ]; then write_env "TF_VAR_github_cd_principal_id" "${IN_GITHUB_CD_PRINCIPAL_ID}"; fi
+          if [ -n "${IN_ADMIN_CIDR}" ]; then write_env "TF_VAR_admin_cidr" "${IN_ADMIN_CIDR}"; fi
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.4"
+          terraform_wrapper: false
+
+      - name: Authenticate to Azure via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_INFRA_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Initialize remote azurerm backend (Entra ID RBAC)
+        run: |
+          terraform -chdir=terraform/infra init -input=false \
+            -backend-config="resource_group_name=${TFSTATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${TFSTATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${TFSTATE_CONTAINER}" \
+            -backend-config="key=infra/terraform.tfstate"
+
+      - name: Execute Terraform action
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          case "${ACTION}" in
+            plan)
+              terraform -chdir=terraform/infra plan -input=false -out=tfplan
+              terraform -chdir=terraform/infra show -json tfplan > terraform/infra/tfplan.json
+              docker run --rm \
+                -v "${{ github.workspace }}:/project:ro" \
+                -w /project \
+                openpolicyagent/conftest:v0.71.1 \
+                test --policy policy/terraform terraform/infra/tfplan.json
+              ;;
+            apply)
+              terraform -chdir=terraform/infra plan -input=false -out=tfplan
+              terraform -chdir=terraform/infra show -json tfplan > terraform/infra/tfplan.json
+              docker run --rm \
+                -v "${{ github.workspace }}:/project:ro" \
+                -w /project \
+                openpolicyagent/conftest:v0.71.1 \
+                test --policy policy/terraform terraform/infra/tfplan.json
+              terraform -chdir=terraform/infra apply -input=false -auto-approve tfplan
+              ;;
+            destroy)
+              terraform -chdir=terraform/infra destroy -input=false -auto-approve
+              ;;
+            *)
+              echo "ERROR: Unsupported Terraform action '${ACTION}'." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Remove temporary plan files
+        if: always()
+        run: rm -f terraform/infra/tfplan terraform/infra/tfplan.json

@@ -75,9 +75,9 @@ hash_edge_password() {
   if command -v caddy >/dev/null 2>&1; then
     printf '%s\n' "$plaintext" | caddy hash-password
   elif command -v docker >/dev/null 2>&1; then
-    printf '%s\n' "$plaintext" | docker run --rm -i caddy:2.9.1-alpine caddy hash-password
+    printf '%s\n' "$plaintext" | docker run --rm -i caddy:2.11.9-alpine caddy hash-password
   else
-    echo "ERROR: Install 'caddy' or 'docker' (caddy:2.9.1-alpine) to compute bcrypt hashes." >&2
+    echo "ERROR: Install 'caddy' or 'docker' (caddy:2.11.9-alpine) to compute bcrypt hashes." >&2
     return 1
   fi
 }

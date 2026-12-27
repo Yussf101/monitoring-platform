@@ -1,0 +1,125 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "Commit SHA (7-40 hex chars) to deploy; defaults to current HEAD of main."
+        required: false
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Core Monitoring VM (OIDC)
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       vars.AZURE_CD_CLIENT_ID != '')
+    env:
+      AZURE_CD_CLIENT_ID: ${{ vars.AZURE_CD_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      AZURE_CORE_VM_NAME: ${{ vars.AZURE_CORE_VM_NAME }}
+    steps:
+      - name: Validate required Azure CD repository variables
+        run: |
+          missing=0
+          for var_name in AZURE_CD_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_RESOURCE_GROUP AZURE_CORE_VM_NAME; do
+            if [ -z "${!var_name}" ]; then
+              echo "ERROR: GitHub repository variable '${var_name}' is not set." >&2
+              missing=1
+            fi
+          done
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Resolve and validate target commit SHA
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_SHA: ${{ inputs.commit_sha }}
+          FALLBACK_SHA: ${{ github.sha }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            raw_sha="${RUN_SHA}"
+          elif [ -n "${INPUT_SHA}" ]; then
+            raw_sha="${INPUT_SHA}"
+          else
+            raw_sha="${FALLBACK_SHA}"
+          fi
+
+          commit_sha="${raw_sha,,}"
+          if ! [[ "${commit_sha}" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "ERROR: Invalid commit SHA '${raw_sha}' (expected 7-40 hex characters)." >&2
+            exit 1
+          fi
+
+          short_sha="${commit_sha:0:7}"
+          echo "COMMIT_SHA=${commit_sha}" >> "${GITHUB_ENV}"
+          echo "SHORT_SHA=${short_sha}" >> "${GITHUB_ENV}"
+          echo "Target release: commit=${commit_sha}, image_tag=sha-${short_sha}"
+
+      - name: Authenticate to Azure via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CD_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Invoke remote deploy.sh and verify success sentinel
+        run: |
+          set -euo pipefail
+
+          remote_script="if /opt/monitoring/ops/deploy.sh '${COMMIT_SHA}' 'sha-${SHORT_SHA}'; then printf '\nDEPLOY_STATUS=OK\n'; else rc=\$?; printf '\nDEPLOY_STATUS=FAIL:%s\n' \"\$rc\"; exit \"\$rc\"; fi"
+
+          result_json="$(az vm run-command invoke \
+            --resource-group "${AZURE_RESOURCE_GROUP}" \
+            --name "${AZURE_CORE_VM_NAME}" \
+            --command-id RunShellScript \
+            --scripts "${remote_script}" \
+            --output json)"
+
+          # az vm run-command invoke exits 0 even when the guest script fails;
+          # parse its JSON output and assert DEPLOY_STATUS=OK appears in stdout.
+          RESULT_JSON="${result_json}" python3 - <<'PY'
+          import json, os, sys
+
+          payload = json.loads(os.environ["RESULT_JSON"])
+          entries = payload.get("value") or []
+          if not entries:
+              print("ERROR: Empty response from az vm run-command invoke.", file=sys.stderr)
+              sys.exit(1)
+
+          full_message = "\n".join(str(e.get("message") or "") for e in entries)
+          print(full_message)
+
+          if "[stdout]" not in full_message:
+              print("ERROR: Response from az vm run-command invoke is missing [stdout] marker.", file=sys.stderr)
+              sys.exit(1)
+
+          stdout_text = full_message.split("[stdout]", 1)[1]
+          if "[stderr]" in stdout_text:
+              stdout_text = stdout_text.split("[stderr]", 1)[0]
+
+          if any(line.strip() == "DEPLOY_STATUS=OK" for line in stdout_text.splitlines()):
+              sys.exit(0)
+
+          print("ERROR: Remote deploy.sh did not emit DEPLOY_STATUS=OK.", file=sys.stderr)
+          sys.exit(1)
+          PY

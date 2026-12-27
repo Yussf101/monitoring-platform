@@ -6,33 +6,129 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  backend-lint:
-    name: Backend Lint (ruff)
+  security-static:
+    name: Static Security & Config Gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install -r backend/requirements.txt ruff
+      - name: Secret scan (gitleaks full history)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            detect --source /repo --log-opts="--all" --redact --exit-code 1
 
-      - name: Lint backend
-        run: ruff check backend/
+      - name: Install Python security scanners
+        run: pip install --no-cache-dir pip-audit bandit
 
-      - name: Lint pipeline
-        run: ruff check pipeline/
+      - name: Audit backend Python dependencies
+        run: pip-audit -r backend/requirements.txt
 
-  backend-test:
-    name: Backend Tests (pytest)
+      - name: Audit pipeline Python dependencies
+        run: pip-audit -r pipeline/requirements.txt
+
+      - name: Static security scan (bandit)
+        run: bandit -ll -r backend/app pipeline ops
+
+      - name: Lint Dockerfiles (hadolint)
+        run: |
+          for df in backend/Dockerfile frontend/Dockerfile pipeline/Dockerfile; do
+            echo "Linting ${df}"
+            docker run --rm -i hadolint/hadolint:v2.14.0-alpine < "${df}"
+          done
+
+      - name: Lint shell scripts (shellcheck)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/mnt:ro" \
+            -w /mnt \
+            koalaman/shellcheck:v0.11.0 \
+            backend/entrypoint.sh ops/*.sh
+
+      - name: Misconfiguration scan (trivy config)
+        run: |
+          mkdir -p "${{ runner.temp }}/trivy-cache"
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo:ro" \
+            -v "${{ runner.temp }}/trivy-cache:/root/.cache" \
+            aquasec/trivy:0.61.1 \
+            config --severity HIGH,CRITICAL --exit-code 1 /repo
+
+  terraform-validate:
+    name: Terraform, Rego & Prometheus Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.4"
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive terraform/
+
+      - name: Validate terraform/bootstrap
+        run: |
+          terraform -chdir=terraform/bootstrap init -backend=false -input=false
+          terraform -chdir=terraform/bootstrap validate
+
+      - name: Validate terraform/infra
+        run: |
+          terraform -chdir=terraform/infra init -backend=false -input=false
+          terraform -chdir=terraform/infra validate
+
+      - name: Verify Rego policies (conftest verify)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/project:ro" \
+            -w /project \
+            openpolicyagent/conftest:v0.71.1 \
+            verify --policy policy/terraform
+
+      - name: Evaluate Terraform HCL against Rego policies (conftest test)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/project:ro" \
+            -w /project \
+            openpolicyagent/conftest:v0.71.1 \
+            test --policy policy/terraform terraform/bootstrap terraform/infra
+
+      - name: Validate Prometheus config and alert rules (promtool)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool \
+            prom/prometheus:v2.55.1 \
+            check config /etc/prometheus/prometheus.yml
+          docker run --rm \
+            -v "${{ github.workspace }}/prometheus:/etc/prometheus:ro" \
+            --entrypoint sh \
+            prom/prometheus:v2.55.1 \
+            -c 'promtool check rules /etc/prometheus/alerts/*.yml'
+
+  backend-lint-test:
+    name: Backend & Ops Lint / Tests
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: "sqlite+aiosqlite:///:memory:"
-      TELEGRAM_BOT_TOKEN: "test"
-      TELEGRAM_CHAT_ID: "test"
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -40,22 +136,28 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install -r backend/requirements.txt
+      - name: Install Python dependencies and ruff
+        run: pip install --no-cache-dir -r backend/requirements.txt -r pipeline/requirements.txt ruff
 
-      - name: Run tests
+      - name: Lint backend, pipeline, and ops (ruff)
+        run: ruff check --config backend/pyproject.toml backend/ pipeline/ ops/
+
+      - name: Run backend unit tests (pytest)
         working-directory: backend
         run: pytest tests/ -v
 
-  frontend-lint-build:
-    name: Frontend Lint & Build
+      - name: Run ops unit tests (pytest)
+        run: pytest ops/tests/ -v
+
+  frontend-lint-test-build:
+    name: Frontend Lint, Test & Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -67,49 +169,90 @@ jobs:
         working-directory: frontend
         run: npm run lint
 
+      - name: Test
+        working-directory: frontend
+        run: npm test
+
       - name: Build
         working-directory: frontend
         run: npm run build
 
-  docker-build-push:
-    name: Build & Push Docker Images
+  container-build-scan-push:
+    name: Build, Scan & Push Container Images
     runs-on: ubuntu-latest
-    needs: [backend-lint, backend-test, frontend-lint-build]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs:
+      - security-static
+      - terraform-validate
+      - backend-lint-test
+      - frontend-lint-test-build
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Compute image repository and short SHA
+        run: |
+          echo "REPO=${GITHUB_REPOSITORY,,}" >> "${GITHUB_ENV}"
+          echo "SHORT_SHA=${GITHUB_SHA:0:7}" >> "${GITHUB_ENV}"
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          load: true
+          push: false
+          tags: |
+            ghcr.io/${{ env.REPO }}/backend:sha-${{ env.SHORT_SHA }}
+            ghcr.io/${{ env.REPO }}/backend:latest
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          load: true
+          push: false
+          tags: |
+            ghcr.io/${{ env.REPO }}/frontend:sha-${{ env.SHORT_SHA }}
+            ghcr.io/${{ env.REPO }}/frontend:latest
+
+      - name: Build pipeline image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./pipeline
+          load: true
+          push: false
+          tags: |
+            ghcr.io/${{ env.REPO }}/pipeline:sha-${{ env.SHORT_SHA }}
+            ghcr.io/${{ env.REPO }}/pipeline:latest
+
+      - name: Scan built images with Trivy (blocking)
+        run: |
+          mkdir -p "${{ runner.temp }}/trivy-cache"
+          for svc in backend frontend pipeline; do
+            image="ghcr.io/${REPO}/${svc}:sha-${SHORT_SHA}"
+            echo "Scanning ${image}"
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "${{ runner.temp }}/trivy-cache:/root/.cache" \
+              aquasec/trivy:0.61.1 \
+              image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${image}"
+          done
+
+      - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Lowercase repository name
-        run: echo "REPO=${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
-
-      - name: Build & push backend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./backend
-          push: true
-          tags: ghcr.io/${{ env.REPO }}/backend:latest
-
-      - name: Build & push frontend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./frontend
-          push: true
-          tags: ghcr.io/${{ env.REPO }}/frontend:latest
-
-      - name: Build & push pipeline
-        uses: docker/build-push-action@v6
-        with:
-          context: ./pipeline
-          push: true
-          tags: ghcr.io/${{ env.REPO }}/pipeline:latest
+      - name: Push scanned images to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          for svc in backend frontend pipeline; do
+            docker push "ghcr.io/${REPO}/${svc}:sha-${SHORT_SHA}"
+            docker push "ghcr.io/${REPO}/${svc}:latest"
+          done
