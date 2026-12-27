@@ -1,0 +1,57 @@
+groups:
+  - name: cloud_native_infrastructure_alerts
+    rules:
+      # Fires when a container with a configured memory limit exceeds 85% working-set usage for 5+ minutes
+      - alert: ContainerHighMemory
+        expr: (container_memory_working_set_bytes{name!=""} / container_spec_memory_limit_bytes{name!=""}) * 100 > 85 and container_spec_memory_limit_bytes{name!=""} > 0
+        for: 5m
+        labels:
+          severity: warning
+          scope: infrastructure
+        annotations:
+          summary: "Container {{ $labels.name }} high memory usage"
+          description: "Container {{ $labels.name }} on {{ $labels.instance }} is using {{ printf \"%.2f\" $value }}% of its memory limit for more than 5 minutes."
+
+      # Fires when a container with a configured CPU quota exceeds 85% CPU usage for 5+ minutes
+      - alert: ContainerHighCPU
+        expr: (sum without (cpu) (rate(container_cpu_usage_seconds_total{name!=""}[5m])) / (container_spec_cpu_quota{name!=""} / container_spec_cpu_period{name!=""})) * 100 > 85 and container_spec_cpu_quota{name!=""} > 0 and container_spec_cpu_period{name!=""} > 0
+        for: 5m
+        labels:
+          severity: warning
+          scope: infrastructure
+        annotations:
+          summary: "Container {{ $labels.name }} high CPU usage"
+          description: "Container {{ $labels.name }} on {{ $labels.instance }} is using {{ printf \"%.2f\" $value }}% of its CPU quota for more than 5 minutes."
+
+      # Fires immediately when cAdvisor records any OOM kill event for a container in the last 5 minutes
+      - alert: ContainerOOMKilled
+        expr: increase(container_oom_events_total{name!=""}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          scope: infrastructure
+        annotations:
+          summary: "Container {{ $labels.name }} was OOM killed"
+          description: "Container {{ $labels.name }} on {{ $labels.instance }} experienced {{ printf \"%.0f\" $value }} OOM kill event(s) in the last 5 minutes."
+
+      # Fires when Prometheus fails to reload its configuration file or alert rules
+      - alert: PrometheusConfigReloadFailed
+        expr: prometheus_config_last_reload_successful == 0
+        for: 2m
+        labels:
+          severity: critical
+          scope: infrastructure
+        annotations:
+          summary: "Prometheus configuration reload failed on {{ $labels.instance }}"
+          description: "Prometheus on {{ $labels.instance }} has been failing to reload its configuration for more than 2 minutes."
+
+      # Fires when core infrastructure exporters (cAdvisor or core-node) become unreachable
+      - alert: ScrapeTargetDown
+        expr: up{job=~"cadvisor|core-node"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          scope: infrastructure
+        annotations:
+          summary: "Infrastructure scrape target {{ $labels.job }} ({{ $labels.instance }}) is down"
+          description: "Prometheus scrape target {{ $labels.instance }} for job {{ $labels.job }} has been unreachable for more than 2 minutes."

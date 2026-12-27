@@ -26,3 +26,15 @@ scrape_configs:
       # Drop the original monitoring_* labels after relabeling
       - regex: "monitoring_.*"
         action: labeldrop
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: "cadvisor"
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  - job_name: "core-node"
+    static_configs:
+      - targets: ["node-exporter:9100"]
