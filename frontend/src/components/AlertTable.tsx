@@ -52,6 +52,10 @@ export function AlertTable({ alerts }: AlertTableProps) {
           const isFiring = alert.status === 'firing';
           const isExpanded = expandedId === alert.id;
           const isCopied = copiedId === alert.id;
+          const sourceDisplay =
+            alert.target_id != null
+              ? `#${alert.target_id}`
+              : alert.source_label?.trim() || 'System';
 
           return (
             <motion.div
@@ -94,7 +98,7 @@ export function AlertTable({ alerts }: AlertTableProps) {
                         {alert.alert_name}
                       </span>
                       <span className="linear-pill shrink-0">
-                        #{alert.target_id}
+                        {sourceDisplay}
                       </span>
                     </div>
                     {alert.message && (
@@ -166,7 +170,9 @@ export function AlertTable({ alerts }: AlertTableProps) {
                         Target Association
                       </span>
                       <span className="text-sm font-mono text-foreground mt-1 block">
-                        Target ID: #{alert.target_id}
+                        {alert.target_id != null
+                          ? `Target ID: #${alert.target_id}`
+                          : alert.source_label?.trim() || 'System'}
                       </span>
                     </div>
                   </div>

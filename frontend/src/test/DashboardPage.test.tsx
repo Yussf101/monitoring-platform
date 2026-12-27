@@ -41,5 +41,13 @@ describe('DashboardPage Component', () => {
     );
 
     expect(await screen.findByRole('heading', { name: /^dashboard$/i })).toBeInTheDocument();
+    expect(screen.getByTitle(/Open full metrics dashboard in Grafana/i)).toHaveAttribute(
+      'href',
+      '/grafana/d/Main-Dashboard'
+    );
+    expect(screen.getByTitle(/Open node metrics in Grafana/i)).toHaveAttribute(
+      'href',
+      '/grafana/d/Main-Dashboard?var-instance=192.168.1.100:9100'
+    );
   });
 });

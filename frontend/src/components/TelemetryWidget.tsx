@@ -1,4 +1,5 @@
 import { Activity, Cpu, HardDrive, Database, Gauge, ExternalLink } from 'lucide-react';
+import { grafanaDashboardUrl } from '../lib/config';
 
 interface TelemetryWidgetProps {
   cpuPercent?: number | null;
@@ -53,7 +54,7 @@ export function TelemetryWidget({
           </div>
 
           <a
-            href="http://localhost:3001/d/Main-Dashboard"
+            href={grafanaDashboardUrl()}
             target="_blank"
             rel="noopener noreferrer"
             aria-label="Open Live Grafana dashboard in new tab"

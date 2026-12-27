@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { getHealth } from '../lib/api';
+import { grafanaDashboardUrl } from '../lib/config';
 import { PulseLogo } from './PulseLogo';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -227,7 +228,7 @@ export function Header({
 
           {/* Grafana Deep Link  (14px, 32px height, 500 weight) */}
           <a
-            href="http://localhost:3001/d/Main-Dashboard"
+            href={grafanaDashboardUrl()}
             target="_blank"
             rel="noopener noreferrer"
             aria-label="Open Grafana Dashboards in new tab"

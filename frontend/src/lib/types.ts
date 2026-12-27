@@ -36,7 +36,8 @@ export interface TargetUpdate {
 
 export interface Alert {
   id: number;
-  target_id: number;
+  target_id: number | null;
+  source_label?: string | null;
   alert_name: string;
   severity: string;
   status: string;

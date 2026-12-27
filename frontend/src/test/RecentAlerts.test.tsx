@@ -40,4 +40,43 @@ describe('RecentAlerts Component', () => {
     expect(screen.getByText('FIRING')).toBeInTheDocument();
     expect(screen.getByText('critical')).toBeInTheDocument();
   });
+
+  it('renders source_label and System fallback instead of #null for infrastructure alerts', () => {
+    const infraAlerts: Alert[] = [
+      {
+        id: 2,
+        target_id: null,
+        source_label: 'container:monitoring-kafka',
+        alert_name: 'ContainerHighMemory',
+        severity: 'critical',
+        status: 'firing',
+        message: 'Kafka container memory high',
+        fired_at: new Date().toISOString(),
+        resolved_at: null,
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: 3,
+        target_id: null,
+        source_label: null,
+        alert_name: 'ControlPlaneWarning',
+        severity: 'warning',
+        status: 'firing',
+        message: 'Control plane check failed',
+        fired_at: new Date().toISOString(),
+        resolved_at: null,
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    render(
+      <MemoryRouter>
+        <RecentAlerts alerts={infraAlerts} />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('container:monitoring-kafka')).toBeInTheDocument();
+    expect(screen.getByText('System')).toBeInTheDocument();
+    expect(screen.queryByText(/#null/i)).not.toBeInTheDocument();
+  });
 });

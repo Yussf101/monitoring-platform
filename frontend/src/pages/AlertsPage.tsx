@@ -76,10 +76,15 @@ export function AlertsPage({ refreshTrigger = 0 }: AlertsPageProps) {
 
     if (search) {
       const q = search.toLowerCase();
+      const targetSource =
+        alert.target_id != null
+          ? alert.target_id.toString()
+          : alert.source_label?.trim() || "system";
       return (
         alert.alert_name.toLowerCase().includes(q) ||
-        (alert.message && alert.message.toLowerCase().includes(q)) ||
-        alert.target_id.toString().includes(q)
+        Boolean(alert.message && alert.message.toLowerCase().includes(q)) ||
+        targetSource.toLowerCase().includes(q) ||
+        Boolean(alert.source_label && alert.source_label.toLowerCase().includes(q))
       );
     }
 

@@ -43,5 +43,10 @@ describe('Header Component', () => {
 
     // Wait for the mounted getHealth check to complete cleanly
     await screen.findByText(/API Connected/i);
+
+    expect(screen.getByLabelText(/Open Grafana Dashboards in new tab/i)).toHaveAttribute(
+      'href',
+      '/grafana/d/Main-Dashboard'
+    );
   });
 });

@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { getTargets, getAlerts } from '../lib/api';
+import { grafanaDashboardUrl } from '../lib/config';
 import type { Target, Alert } from '../lib/types';
 import { StatCard } from '../components/StatCard';
 import { RecentAlerts } from '../components/RecentAlerts';
@@ -205,7 +206,7 @@ export function DashboardPage({ refreshTrigger = 0 }: DashboardPageProps) {
             {/* Button to Grafana to show full metrics dashboard */}
             <div className="flex items-center gap-2 shrink-0">
               <a
-                href="http://localhost:3001/d/Main-Dashboard"
+                href={grafanaDashboardUrl()}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex items-center gap-1.5 h-8 px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-xs font-medium text-foreground transition-colors shadow-xs"
@@ -227,7 +228,7 @@ export function DashboardPage({ refreshTrigger = 0 }: DashboardPageProps) {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {targets.slice(0, 6).map((target) => {
                   const port = target.port || 9100;
-                  const grafanaUrl = `http://localhost:3001/d/Main-Dashboard?var-instance=${target.ip_address}:${port}`;
+                  const grafanaUrl = grafanaDashboardUrl(`${target.ip_address}:${port}`);
 
                   return (
                     <div

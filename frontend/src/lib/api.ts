@@ -8,10 +8,20 @@ import type {
   DiscoveryTarget 
 } from './types';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+import { API_BASE_URL } from './config';
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -27,7 +37,7 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
     } else if (Array.isArray(errorData.detail)) {
       errorMessage = errorData.detail.map((e: any) => `${e.loc?.join('.') || 'Field'} - ${e.msg}`).join(', ');
     }
-    throw new Error(errorMessage);
+    throw new ApiError(errorMessage, response.status);
   }
 
   // Handle 204 No Content
@@ -104,5 +114,5 @@ export async function getDiscoveryTargets(): Promise<DiscoveryTarget[]> {
 
 // Health Check
 export async function getHealth(): Promise<{ status: string; service: string }> {
-  return apiFetch<{ status: string; service: string }>('/');
+  return apiFetch<{ status: string; service: string }>('/api/health');
 }
